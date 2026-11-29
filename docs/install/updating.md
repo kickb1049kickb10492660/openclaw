@@ -34,6 +34,11 @@ schema steps in place, then confirms readiness. It does not migrate a private
 state tree, run a Doctor chain, rebuild databases generically, or swap database
 files to publish the upgrade.
 
+Outside an update trial, startup's ACP metadata scan skips agents whose stores
+are already refused. The affected agent remains unavailable, with its name and
+repair command in the agent list and `openclaw status --all`; healthy agents
+keep serving. Trial startup retains its existing refusal and rollback behavior.
+
 A compatible schema step that preserves the derived minimum reader version
 needs no recovery image. Before a step raises that floor, boot records an
 independent preimage for the affected database. If the trial fails, the launcher
@@ -45,6 +50,8 @@ for server-backed storage requirements.
 
 `--no-restart` prepares the release but leaves the running Gateway alone; its next
 start still receives the same automatic trial and rollback protection.
+Running `openclaw --container <name> gateway run` targets the container, not the
+host Gateway, so it leaves the host release pending even if the lookup fails.
 The first conversion keeps existing PATH shims working through forwarding
 entries and stages an owned user service's launcher definition with a backup.
 System-owned service definitions keep their forwarding entries.
@@ -87,15 +94,9 @@ This recovery repair is supplied by the candidate CLI; older updaters using
 
 For a Linux system service, run maintenance as the account in its `User=` setting
 with the service's existing `HOME`, `OPENCLAW_HOME`, `OPENCLAW_STATE_DIR`,
-`OPENCLAW_CONFIG_PATH`, and profile selectors. A plain `sudo openclaw update`
-uses root's selectors; it does not automatically adopt the service account.
-
-For an administrator-managed global npm package, replace the package with
-`sudo npm install -g openclaw@latest`, then restart the existing system unit with
-`sudo systemctl restart <unit>.service`. Use the installed unit's name and leave
-its service configuration and file ownership unchanged. Direct Gateway startup
-already migrates old configuration and database schemas in the selected state
-directory; no separate state copy or account adoption is needed.
+`OPENCLAW_CONFIG_PATH`, and profile selectors. When that account differs from
+the one running `openclaw update`, the update is refused before anything changes;
+see [Linux system service run by another account](#linux-system-service-run-by-another-account).
 
 App-owned packages declare their update owner in `openclaw-install-owner.json`
 at the package root. For `owner: "macos-app"`, update OpenClaw.app through its
@@ -122,8 +123,7 @@ step; mixing artifacts from different builds is unsupported.
 
 For Docker, Podman, and Kubernetes image replacements, see
 [Upgrading container images](/install/docker#upgrading-container-images). The
-image entrypoint runs Doctor before starting the Gateway and exits if mounted
-state cannot be repaired safely.
+entrypoint starts the Gateway directly; boot migrates supported state in place.
 
 For distro packages and image-based systems (bootc, rpm-ostree), see
 [System-package and image-based installs](/install/updating/update-methods#system-package-and-image-based-installs).
@@ -135,6 +135,103 @@ Before a significant update, [create a verified backup](#before-updating-create-
 Automatic config copies and migration recovery originals are not a full-state
 backup.
 
+## Linux system service run by another account
+
+A common Linux layout has an administrator-managed global npm package owned by
+root and a systemd system unit whose `User=` is a service account, with the
+service's state in that account's `HOME` or in the unit's `OPENCLAW_STATE_DIR`.
+For this layout, run the update as root:
+
+```bash
+sudo openclaw update --yes
+```
+
+When the installed system unit can be identified as running this package under
+another account, root replaces only the package and restarts that unit. This
+package-only branch does not open OpenClaw databases, run Doctor, create a state
+snapshot, or record an update run. CLI bootstrap can still load the selected
+state directory's `.env` before this branch runs.
+The service's own boot, running as `User=`, migrates its state and converges plugins.
+The unit's environment, profile, state selectors, and file ownership stay unchanged.
+
+Before replacing the package, the CLI runs only the unit's recorded runtime's
+`--version` through `runuser` as the service account, without its loader environment.
+An incompatible runtime or failed probe refuses before replacement, with the
+cause and the runtime change needed. `runuser` from util-linux must be installed.
+
+The CLI checks that systemd reports the unit active and prints the commands to
+inspect the service. It does not assume HTTP when TLS is configured only in the
+service's state: active does not prove that startup migration has completed.
+
+```bash
+sudo systemctl status openclaw-gateway.service
+sudo journalctl -u openclaw-gateway.service
+```
+
+Use the installed unit's name if it differs. With `--no-restart`, only the
+package is replaced; the CLI tells you to restart and check the unit yourself.
+This package-only path does not change the service's saved update channel.
+Older installed updaters can still refuse this layout and print manual recovery
+guidance. Non-root cross-account updates remain refused.
+
+Before a significant update, create a verified backup as the service account
+with its existing selectors (see [Before updating](#before-updating-create-a-verified-backup)).
+
+### Older installed updaters
+
+If an older updater refuses this layout before installing the new package, do
+not repeat the same update command. Replace the package manually:
+
+1. If that run explicitly selected the service's state, its log or report may
+   now belong to root. Give those files back to the service account before
+   making the backup:
+
+   ```bash
+   sudo find /var/lib/openclaw/.openclaw -xdev -user 0 -exec chown openclaw {} +
+   ```
+
+2. Create a verified backup as the service account, preserving the unit's home,
+   state, config and profile selectors:
+
+   ```bash
+   sudo -u openclaw env HOME=/var/lib/openclaw OPENCLAW_STATE_DIR=/var/lib/openclaw/.openclaw \
+     openclaw backup create --verify --output /var/lib/openclaw
+   ```
+
+3. Replace the package with its owning package manager, then restart and inspect
+   the existing unit. For npm (omit `--allow-scripts=openclaw` on npm 11.15 and earlier):
+
+   ```bash
+   sudo npm install -g openclaw@latest --allow-scripts=openclaw && {
+     sudo systemctl reset-failed openclaw-gateway.service || true
+     sudo systemctl restart openclaw-gateway.service
+   }
+   sudo systemctl status openclaw-gateway.service
+   sudo journalctl -u openclaw-gateway.service
+   ```
+
+   Under npm 12's default script policy, `--allow-scripts=openclaw` is required:
+   without it, npm exits 0 but leaves the install incomplete. While npm replaces
+   the package, the running Gateway can notice the change and restart into the
+   partly written package, which fails to start until npm finishes. On a slow
+   install the unit can reach systemd's start limit, and a plain `restart` is
+   then refused; `reset-failed` clears that. The unit is reset and restarted
+   only after the install succeeds, and the restart runs even if `reset-failed`
+   reports an error. Expect the Gateway to be unavailable for part of the
+   install; how long depends on how long the install takes. In test runs it was
+   about 10 seconds with a fast install and 59 seconds with a 3-minute install.
+   If the install is interrupted, run the same commands again.
+
+Substitute the actual account, paths, package manager, and unit name. Retain the
+verified backup until the updated service is healthy.
+
+Gateway startup migrates configuration and database schemas in the selected state
+directory, so no separate state copy, Doctor run, or account adoption is needed.
+Do not run `openclaw doctor` or `openclaw update repair` as root against the
+service's state. Reinstalling the previous package alone does not undo a schema
+migration made by the new Gateway; to go back, restore the verified backup with
+it (see [Rollback and recovery](/install/updating/rollback-and-recovery)).
+
 ## Local packaged-code overrides
 
 Prepared-release updates currently refuse `--reapply-local-overrides` instead of
@@ -145,6 +242,12 @@ until you have verified the updated Gateway; automatic rollback restores the
 previous release, not manual edits made to the new one.
 
 ## Update implementation contract
+
+Candidate Doctor reads both legacy shared-auth rows under maintenance custody.
+If both rows are absent, Doctor records the ownership and migration receipts
+without reopening the agent database for cleanup. The complete repair plan still
+migrates queued outbound deliveries and imports session data. The installed
+updater needs no change.
 
 ### Release updates
 
@@ -161,25 +264,42 @@ The Gateway's `update.run` and `openclaw update` both use one path:
    Gateway reports ready. After two failed starts, a configuration refusal
    (exit 78), or when the trial budget ends, it restores the previous release
    and recorded raised-floor database preimages.
+   Outside a trial, exit 78 restarts the child with the same crash backoff as
+   other failures: 1, 2, 5, 10, then 30 seconds.
 6. Preparation records refusals, already-current results, and failures before
    activation. It checks for an active trial while holding its preparation lock.
    After activation of a modern launcher trial, only the Gateway that is ready settles the run
    from the launcher trial and preparation lock. A published trial takes precedence
    over an expired lock for the same run. Only a Gateway that runs the target build
-   records success. It settles once after required plugin work, so the final
-   summary and notice include its result. Restored files alone do not prove that
-   the previous Gateway is serving. Startup does not infer a failed update from
-   PID reuse or uptime.
-7. After the result is recorded, the serving release runs advisory Doctor inspections
-   in the background. The same update details receive their results without a page
-   reload. Only warning and error findings add advice; inspections do not delay
-   completion, fail the update, or trigger rollback.
-8. The serving release updates installed plugins in the background, then reloads
-   changed plugins through the existing runtime lifecycle. The run settles and
-   sends one notice after this work finishes. Plugin failures appear in that
-   summary with the failed step and exact next command; they never fail the core
-   update or trigger rollback. A successful reload's warnings stay in the plugin
-   step details without marking activation failed or requesting a retry.
+   records success. The first core-ready announcement settles the run through the
+   same owner as startup completion, before background plugin work, and sends the
+   result notice. Restored files alone do not prove that the
+   previous Gateway is serving. Startup does not infer a failed update from PID
+   reuse or uptime.
+7. Every Gateway boot updates installed plugins in the background after core
+   readiness, then reloads changed plugins through the existing runtime lifecycle.
+   Changes only to resolution, installation, or capability acceptance timestamps
+   do not reload a plugin or request an already-current update's Gateway restart.
+   A pending trial defers this work. The first plugin result and next command appear
+   in matching update details while that plugin step is unsettled; later boots do
+   not rewrite the recorded result. Failures otherwise use the Gateway warning log.
+   Plugin work does not delay or rewrite the core result, send another notice, or
+   trigger rollback. Successful reload warnings stay advisory in plugin details
+   without marking activation failed or requesting a retry.
+
+Saved update history does not grant or refuse a new release update. After taking
+its preparation lock and checking the installation, the serving release marks
+other unfinished runs `failed` with reason `interrupted`, then continues. It
+preserves its own run and the run handed over by its serving launcher trial.
+Historical plugin-cohort records remain unchanged; the new update does not
+adopt or replay their rollback.
+
+Recovery admission still refuses a live in-place update lease and an
+`.openclaw-restore-*` directory that may contain the only original state files.
+Current preparation locks, active trials, and ordinary preflight checks still
+apply. Owned release leftovers are collected by path after the Gateway is ready,
+never by matching version strings. Doctor retains its separate cleanup for old
+in-place updater runtimes; that process census is not on the update critical path.
 
 Packaged bundled plugins belong to the selected core release, not a second
 plugin installation. Channel synchronization retires obsolete compiled-bundle
@@ -221,7 +341,8 @@ owner, then rerun the update. A stopped Gateway remains updatable.
 `discoverDatabases` is the state transaction inventory. Boot uses that inventory
 to plan pending canonical schema steps and their derived minimum reader floors
 before mutating live databases. A schema-version increase alone does not require
-a preimage: compatible steps run in place without one.
+a preimage: compatible steps run in place without one. Update preflight requires
+1.4 GB free on the installation filesystem, not space for a full copy of state.
 
 Shipped copy-based releases can leave a durable `.upgrade-*/plan.json` after an
 interrupted publication. Boot first settles that existing intent under exclusive
@@ -334,6 +455,12 @@ On Windows, the task supervisor starts without the Gateway's config or state
 bootstrap. Only its child opens the state databases; the waiting supervisor must
 not retain a connection or admission descriptor across a release switch.
 
+Outside an update trial, a format-5 launcher returns the Gateway's exit status
+when the Gateway reports invalid arguments. For example, `openclaw gateway run
+--port typo` prints the port error once and exits 1. A missing `--password-file`
+is not an argument error: the launcher retries, so the Gateway can start once
+the file is available. Unexpected exits still restart.
+
 The Gateway's launcher IPC listener does not keep the child process alive. Once
 Gateway cleanup settles, the child exits naturally so the resident launcher can
 start the pending release, including after a rollback. Stop and readiness messages
@@ -430,10 +557,21 @@ flow names the shipped-updater contract or unmoved route that it serves.
 
 The release CLI uses one client deadline for Gateway requests, status polling,
 restart requests, and a capability-consent retry through a replacement Gateway.
+It retains the latest Gateway-acknowledged `runId` through unavailable status and
+CLI errors, and prints the ID at acknowledgement in human output. An ID alone does
+not confirm completion. See [status and history](/cli/update/status-and-history) for
+JSON output shapes.
 Expiry stops client work and joins connection cleanup; it does not cancel an
 accepted server update or invalidate a published trial. Run `openclaw update status`
 before retrying an unconfirmed request. Preparation and installed-package delegation
 retain their own lifecycle budgets. The installed CLI must contain this repair.
+
+The serving Gateway settles its resident activation run from core readiness, not
+from a detached maintenance tick. It waits for the resident launcher's committed
+trial acknowledgment; if their IPC channel disconnects, it reads the trial once
+from disk instead. A slow acknowledgment cannot spend a one-shot settlement before
+the launcher commits. Required plugin work stays on the Gateway's existing update
+watcher. The candidate must contain this repair; older installed CLIs need no change.
 
 Gateway post-ready maintenance and `openclaw update repair` refresh the known
 legacy Git launcher from development build `d44f263`, which incorrectly counted
@@ -462,26 +600,29 @@ the original history entry unchanged with the healthy release still selected.
 
 The Gateway preserves existing repair acknowledgments, unrelated failures, and
 recovery records. It needs one matching publication receipt before it can record
-success and run advisory Doctor inspections and plugin maintenance. If the older
+success. If the older
 updater exits because it can't read the migrated schema, its exit status still
 reflects that refusal.
 
-Prepared-release plugin maintenance normally runs after the candidate has migrated
-state and reported ready. Downgrades retain pre-trial maintenance because older
-releases do not have the post-ready job and do not migrate the schema forward.
-The previous Gateway no longer owns the shared state during post-ready maintenance,
-and plugin downloads and installs do not extend the restart outage. Core success
-is recorded first; final plugin results arrive later in the open details. The
-existing trial record carries explicit `--accept-capabilities` consent; an absent
-field does not approve new capabilities. Maintenance has a ten-minute command
-budget. A Gateway stop during that work can leave no plugin result for that
-update. Published compatible plugin versions load at the next Gateway start;
-`openclaw plugins update --all` finishes the rest. The next core update also retries.
+Plugin maintenance runs after every Gateway boot reports ready, including manual
+Git pulls, global package replacements, image swaps, and standalone binaries.
+Semver-lower candidates retain pre-trial maintenance when neither their declared
+state nor agent schema is newer than the running build's; older releases lack the
+post-ready job. Missing schema metadata retains that legacy behavior. A lower
+version carrying either newer schema waits until its own Gateway is ready, so
+candidate maintenance cannot migrate live stores before the trial.
+This decision must be present in the installed updater; shipped beta updaters
+keep their existing pre-trial behavior. Plugin downloads and installs
+do not extend the restart outage. Core success is recorded first; plugin results
+arrive later in matching update details. Boot maintenance does not inherit
+`--accept-capabilities` consent from an update trial: widened capabilities are
+declined with the existing recovery command. Maintenance has a ten-minute command
+budget. A Gateway stop can leave no plugin result for that boot; the next boot
+tries again. `openclaw plugins update --all` also runs maintenance explicitly.
 Core rollback does not wait for plugin maintenance, and a candidate that fails
-before readiness does not update plugins on an upgrade. The candidate must contain
-the post-ready maintenance call; the installed updater must contain the version-aware
-pre-restart decision. A Git target with the same version string but an older revision
-does not receive plugin maintenance; run `openclaw plugins update --all` in that case.
+before readiness does not update plugins. The candidate must contain the post-ready
+maintenance call; the installed updater must contain the version-and-schema-aware
+pre-restart decision.
 The internal maintenance-command result carries exact install-record hashes into
 the existing batch reload check. A record changed again before reload is refused.
 Removed records do not hot-unload a running plugin; the existing metadata-only
@@ -632,7 +773,7 @@ On Gateway startup, older supported database schemas advance through their
 canonical migration owners on the live databases under exclusive custody. Boot
 does not copy configuration into a private tree, run a Doctor chain, or publish
 replacement database files. Existing configuration reading and normalization
-stay with their canonical owners; advisory Doctor inspections run after readiness.
+stay with their canonical owners.
 
 If an earlier upgrade already broke a scheduled job, run `openclaw doctor --fix`.
 While the applied upgrade receipt remains, Doctor can verify the saved account at
@@ -1064,6 +1205,9 @@ initiating process; only serializable options cross the migrated-update handoff.
 
 Native `openclaw update migrate` reports progress while inspecting configuration
 and schemas, capturing its database backup, and verifying the migrated schemas.
+Recovery copies use short filenames even when the state directory is deeply
+nested. The backup directory's `sources.json` maps each relative filename to its
+original absolute database path, independently of the recovery receipt or run history.
 Before reporting migration complete, the candidate checks configured and discovered
 nonheld agent databases against its schema and ownership requirements using the
 post-Doctor configuration. This includes stores startup can reopen after their
@@ -1667,6 +1811,12 @@ See [container image updates](/install/docker#upgrading-container-images),
 [downgrade limitation](/install/updating/rollback-and-recovery#downgrade) before
 changing images or restoring an older OpenClaw version.
 
+## Upgrading after a legacy Linux Gateway crash
+
+A namespace-less Linux Gateway lock remains an explicit-recovery case. Candidate Doctor may report that it cannot verify Gateway ownership, even when the lock's matching SQLite lease is missing or expired, because lease expiry and host-local PID observations do not prove that a holder in another PID namespace stopped. Follow the [explicit recovery guidance](/gateway/gateway-lock#recovering-an-older-legacy-record) from a current OpenClaw CLI using the same state and profile, then retry the update.
+
+If the old updater rolls back before the fixed CLI is available, keep the restored installation healthy and use the candidate or next installed CLI only for the inspected `gateway recover-lock` command. Do not remove the record while any container or host process might still be using that state.
+
 ## Upgrading very old versions
 
 Current Doctor can migrate pre-July cron jobs, Voice Wake settings, conversation
@@ -1755,9 +1905,9 @@ openclaw update
 ### Host prerequisites
 
 Before preparing a release, the updater checks that Node satisfies the target's
-requirements, required tools are available (Git and pnpm for source builds, npm
-for packages), and the install and state filesystems have room for the release
-and any required raised-floor preimages. Refusals name what to install or free.
+requirements, required tools are available (Git for source builds, npm for
+packages), and the installation filesystem has at least 1.4 GB free.
+Refusals name what to install or free.
 
 On macOS, if the updater selects `/usr/bin/git` and there is no active
 developer directory, run `xcode-select --install` to install the Command Line
@@ -2429,12 +2579,46 @@ The updater in a checkout built from `main` between 2026-11-17 and 2026-11-19 (i
 releases under `git-install/releases/<release>/build`) never rebuilds the checkout, so after a
 database migration neither it nor the checkout's `openclaw` command can open the migrated data.
 That updater runs first and cannot be patched. When the new release would migrate state, its own
-check stops the update before the release is switched: the checkout and the Gateway stay as they
-were, the release link names at most a release of the code that already serves (the first run
-creates one), and the output names the schema change and the rebuild below. Running
-`openclaw update` again stops at the same point with the same message until the checkout is
-rebuilt. Nothing rebuilds it automatically, on any platform. Run the printed line once from the
-checkout. With the default state directory it reads:
+check stops that updater before the release is switched and finishes the update itself, on
+Linux with a systemd user Gateway service and on macOS with a launchd Gateway LaunchAgent:
+
+1. The check keeps the release the updater just built (it moves to `git-install/recovery`) and
+   starts a recovery job that outlives the updater and the Gateway restarts: a transient systemd
+   user service (`openclaw-update-recovery`) or a separate launchd job in your login session
+   (`ai.openclaw.update-recovery`). The updater then reports this one update as failed; its
+   output says the new release is finishing the update and how to follow it.
+2. The recovery waits for the updater to exit, fast-forwards the checkout's branch to the
+   release's commit, and restarts the Gateway on the release the updater built, which migrates
+   state at startup.
+3. It rebuilds the checkout (`pnpm install --frozen-lockfile` and `pnpm build`) while that
+   release serves, then restarts the Gateway on the rebuilt checkout.
+4. It removes the older updater's link `git-install/lib/node_modules/openclaw`, its releases
+   and the kept release, and records the outcome for `openclaw update status`.
+
+The Gateway is down only for the two restarts: the first lasts as long as the boot migration, the
+second a few seconds. Until the rebuild finishes, the checkout's `openclaw` command may fail or
+refuse the migrated data. Follow the job with `systemctl --user status openclaw-update-recovery`
+and `journalctl --user -u openclaw-update-recovery` on Linux, or in
+`<state dir>/logs/update-recovery.log` on macOS. The definition of the Gateway service from
+before the recovery stays beside it with the suffix `.before-update-recovery`.
+
+If the release fails to start before it migrated anything, the recovery puts the previous build
+back and it serves. If something fails after the migration (for example `pnpm build` in the
+checkout), the Gateway keeps serving the release, and the recorded outcome and the job's log name
+the one command that finishes the update, run from the checkout:
+
+```sh
+pnpm install --frozen-lockfile && pnpm build && openclaw gateway install --force
+```
+
+Nothing in the checkout is reset, stashed or forced. The check prints the reason and the
+by-hand rebuild below instead, and changes nothing, when the recovery cannot run: another
+platform, no systemd user manager or no launchd login session, a Gateway service that is stopped
+or runs another installation, a dirty checkout or one that cannot fast-forward to the release,
+an `openclaw` command on `PATH` from another installation, less than 4 GiB free, no `pnpm`, or
+unreadable schema versions. Running `openclaw update` again stops at the same point with the same
+message until the checkout is rebuilt. Run the printed line once from the checkout. With the
+default state directory it reads:
 
 ```sh
 oc_link= && git pull --ff-only && openclaw gateway stop --force && pnpm install --frozen-lockfile && pnpm build && oc_link=$(readlink "$HOME/.openclaw/git-install/lib/node_modules/openclaw" || true) && rm -f "$HOME/.openclaw/git-install/lib/node_modules/openclaw" && openclaw gateway install --force || { [ -z "$oc_link" ] || [ -L "$HOME/.openclaw/git-install/lib/node_modules/openclaw" ] || ln -s "$oc_link" "$HOME/.openclaw/git-install/lib/node_modules/openclaw"; openclaw gateway start; false; }
@@ -2444,7 +2628,7 @@ The printed line names your state directory relative to `$HOME`. For a state dir
 it, the line starts by requiring `OPENCLAW_STATE_DIR` in the shell and changes nothing without it.
 On Windows the update prints the same steps to run one at a time.
 
-The Gateway is down while the checkout builds. The older updater's release link
+With the printed line, the Gateway is down while the checkout builds. The older updater's release link
 (`git-install/lib/node_modules/openclaw`) is removed after the build, because while it exists
 `openclaw gateway install` binds the service to that updater's launcher, which keeps serving the
 old release. The reinstalled service then starts the rebuilt Gateway, which migrates state at
@@ -2457,9 +2641,9 @@ Later `openclaw update` runs use the rebuilt checkout's updater. The release the
 named stays on disk (about 4.4 GiB under `git-install/releases`) and is no longer used. To free
 that space, remove that release directory, then run `git worktree prune` in the checkout. Updates that change no schema still
 go through the older updater; when its Gateway fails at startup (the web search case above), run
-them from a terminal with the checkout's `openclaw`, not from the Control UI. This check stays
-until there is evidence that those updaters can cross a schema change on their own; a published
-release does not replace the updater these checkouts run.
+them from a terminal with the checkout's `openclaw`, not from the Control UI. The check and the
+automatic recovery stay until there is evidence that no installed updater from that range still
+needs them; a published release does not replace the updater these checkouts run.
 
 The inspection reports data at risk only on evidence: a schema that moved, or a store it
 cannot read after a new-version Doctor or boot check may have written it. When no
